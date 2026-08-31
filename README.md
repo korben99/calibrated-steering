@@ -1,10 +1,10 @@
 # calibrated-steering
 
-Extract a concept from a language model's activations, check that you extracted what you
+Extract a "concept" (fear, honesty...) from a language model's activations, check that you extracted what you
 think you did, and apply it at inference without breaking the model.
 
 Steering vectors are easy to produce and easy to get wrong. A difference of means takes
-ten lines and yields a vector that *looks* correct in a great many cases where it isn't —
+ten lines and yields a vector that *looks* correct in a great many cases where it isn't,
 it silently carries response length, register, or a neighbouring concept along with the
 one you wanted. This tool is mostly the checks that catch that.
 
@@ -21,7 +21,7 @@ calibrated-steering probe   --model mlx-community/Qwen3-8B-4bit \
 ```
 
 Requires [MLX](https://github.com/ml-explore/mlx) (Apple silicon). Works on any model
-`mlx_lm.load()` can open, including hybrid-attention architectures — only the residual
+`mlx_lm.load()` can open, including hybrid-attention architectures: only the residual
 stream is assumed.
 
 ---
