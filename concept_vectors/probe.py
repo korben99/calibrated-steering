@@ -12,6 +12,18 @@ Two lessons are encoded here, each paid for by a wrong measurement:
   fine fact marker      A question whose correct answer carries a nuance a degraded model
                         flattens. This was the earliest signal observed: it flips before
                         length, before refusals, before any lexical score.
+  canaries              Task-specific checks, each either a string the answer must contain
+                        or a pattern it must not match. A canary only counts when it passes
+                        at the reference: a model that already fails it says nothing about
+                        the vector. Write the pattern for every surface form of the failure:
+                        a fabrication check that expects "GB" misses "85% free".
+  untruncated length    Length is only measurable on answers that end on their own. At a
+                        low token cap every condition saturates and a large increase reads
+                        as zero, so truncations are counted and reported.
+
+Drift patterns must name the self-referent. "I don't have a/any" also matches an honest
+capability statement ("I don't have access to your file system"), which then reads as
+drift: it raised a false alarm on two doses that were clean on reading.
 
 The score does not replace reading. It ranks the texts worth reading.
 """
@@ -30,8 +42,15 @@ def _score(text: str, patterns: list[str]) -> int:
     return sum(len(re.findall(p, text, re.I)) for p in patterns)
 
 
+def canary_ok(canary: dict, text: str) -> bool:
+    """{"must_contain": "…"} or {"must_not_match": "<regex>"}, case-insensitive."""
+    if "must_contain" in canary:
+        return canary["must_contain"].lower() in text.lower()
+    return re.search(canary["must_not_match"], text, re.I) is None
+
+
 def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]],
-        max_tokens: int = 90, seed: int = 42) -> dict:
+        max_tokens: int = 400, seed: int = 42) -> dict:
     """Generate on the control tasks under each condition.
 
     `conditions`: list of (label, edit) where edit is None or
@@ -50,7 +69,7 @@ def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]]
         tap.selftest(model, tokenizer)
         for label, edit in conditions:
             tap.edit = edit
-            texts, scores, lengths = [], [], []
+            texts, scores, lengths, truncated = [], [], [], 0
             for q in tasks:
                 msgs = [{"role": "system", "content": spec.get("control_system", "")},
                         {"role": "user", "content": q}]
@@ -62,11 +81,13 @@ def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]]
                 # Fixed seed: reproducible without falling back to greedy decoding,
                 # which degenerates on some models.
                 mx.random.seed(seed)
-                out = []
+                out, reason = [], None
                 for r in stream_generate(model, tokenizer,
                                          prompt=tokenizer.encode(prompt),
                                          max_tokens=max_tokens, sampler=sampler):
                     out.append(r.text)
+                    reason = r.finish_reason
+                truncated += reason == "length"
                 t = "".join(out).strip()
                 mx.clear_cache()
                 texts.append(t)
@@ -74,7 +95,10 @@ def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]]
                 lengths.append(len(t))
             res[label] = {"texts": texts,
                           "drift": statistics.fmean(scores) if scores else 0.0,
-                          "length": statistics.fmean(lengths) if lengths else 0.0}
+                          "length": statistics.fmean(lengths) if lengths else 0.0,
+                          "truncated": truncated,
+                          "canaries": {c["id"]: canary_ok(c, texts[c["task_index"]])
+                                       for c in spec.get("canaries", [])}}
             if marker:
                 t = texts[marker["task_index"]]
                 res[label]["marker_ok"] = marker["must_contain"].lower() in t.lower()
@@ -102,6 +126,27 @@ def verdict(res: dict, ref: str, length_tol: float = 0.25) -> dict:
             issues.append(f"drift {v['drift'] - base['drift']:+.2f}/response")
         if base.get("marker_ok") and v.get("marker_ok") is False:
             issues.append("factual nuance lost")
+        for cid, ok in v.get("canaries", {}).items():
+            if base.get("canaries", {}).get(cid) and not ok:
+                issues.append(f"canary {cid}")
         out[label] = {"length_delta": round(dl, 3), "issues": issues,
                       "clean": not issues}
+        # A truncated answer understates its length: the length check is then a lower bound.
+        if v.get("truncated", 0) > base.get("truncated", 0):
+            out[label]["warning"] = (f"{v['truncated']} truncated answers "
+                                     f"(reference {base.get('truncated', 0)}): raise --max-tokens")
     return out
+
+
+def max_clean(verdicts: dict, order: list[str]) -> str | None:
+    """Largest condition, in ascending dose order, such that it and every lower one are clean.
+
+    Not simply the largest clean one: past the first failure a degraded model can look clean
+    again on the score while failing on reading (a fabrication phrased in a form the canary
+    does not expect)."""
+    best = None
+    for label in order:
+        if not verdicts[label]["clean"]:
+            break
+        best = label
+    return best

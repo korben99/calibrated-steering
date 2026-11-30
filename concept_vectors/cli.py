@@ -47,7 +47,7 @@ def cmd_extract(a) -> int:
 
 
 def cmd_probe(a) -> int:
-    from .probe import run, verdict
+    from .probe import max_clean, run, verdict
 
     spec = json.loads(Path(a.concepts).read_text(encoding="utf-8"))
     model, tok = _load(a.model)
@@ -67,11 +67,16 @@ def cmd_probe(a) -> int:
               f"{('ok' if mk else 'lost') if mk is not None else '—':>11}"
               + ("" if label == "reference"
                  else ("  ✅" if verd[label]["clean"]
-                       else "  ⚠️ " + ", ".join(verd[label]["issues"]))))
+                       else "  ⚠️ " + ", ".join(verd[label]["issues"]))
+                 + (f"  ({verd[label]['warning']})" if label != "reference"
+                    and "warning" in verd[label] else "")))
+    # The alphas are probed in the order given: pass them in ascending order.
+    best = max_clean(verd, [label for label, _ in conds[1:]])
+    print(f"\nlargest clean dose (it and every lower one clean): {best or 'none'}")
     if a.show:
         for label, v_ in res.items():
             print(f"\n── {label} ──")
-            for q, t in zip(spec["control_tasks"], v_["textes"]):
+            for q, t in zip(spec["control_tasks"], v_["texts"]):
                 print(f"  › {q}\n    {t[:220]}")
     print("\nThe score ranks which texts to read; it does not replace reading them.")
     return 0
@@ -110,10 +115,11 @@ def main() -> int:
     b.add_argument("--concepts", required=True)
     b.add_argument("--vectors", required=True, help="path to the .npy")
     b.add_argument("--layer", type=int, required=True)
-    b.add_argument("--alphas", default="0.5,1.0,2.0")
+    b.add_argument("--alphas", default="0.5,1.0,2.0", help="ascending order")
     b.add_argument("--lam", type=float, default=1.0,
                    help="1 = addition · 0 = replacement · in between = attenuation")
-    b.add_argument("--max-tokens", type=int, default=90)
+    b.add_argument("--max-tokens", type=int, default=400,
+                   help="high enough that answers end on their own, or length is not measured")
     b.add_argument("--seed", type=int, default=42)
     b.add_argument("--show", action="store_true", help="print the generated texts")
     b.set_defaults(func=cmd_probe)
