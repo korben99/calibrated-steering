@@ -24,11 +24,14 @@ class ResidualTap:
         self.layers = self._find_layers(model)
         self.captured: list[tuple[int, mx.array]] = []
         self.enabled = False
-        # (from_layer, unit vector, alpha, lambda):
-        #     h ← h + (λ−1)·v(v·h) + α·v      applied at every layer ≥ from_layer
+        # (layer, unit vector, alpha, lambda), or a list of them, each applied at its ONE layer:
+        #     h ← h + (λ−1)·v(v·h) + α·v
         # i.e. on the model's own component c along v:   c → λ·c + α
         #   λ=1 addition only · λ=0 replacement · 0<λ<1 attenuation
-        self.edit: tuple[int, mx.array, float, float] | None = None
+        # A layer range is a list of edits, written out: α applied silently to every later
+        # layer accumulates and can invert the effect.
+        self.edit: tuple | list | None = None
+        self.calls = 0
         self._orig: list = []
 
     @staticmethod
@@ -52,14 +55,21 @@ class ResidualTap:
                 if i is None:
                     return out
                 h = out[0] if isinstance(out, tuple) else out
+                edits = tap.edit if isinstance(tap.edit, list) else [tap.edit] if tap.edit else []
+                for layer, vec, alpha, lam in edits:
+                    if layer != i:
+                        continue
+                    # Cast to the stream's dtype: a float32 vector would promote every later
+                    # layer to float32 in steered conditions only, so steered and unsteered
+                    # runs would differ in arithmetic as well as in direction.
+                    v = vec.astype(h.dtype)
+                    if lam != 1.0:
+                        h = h + (lam - 1.0) * (h * v).sum(axis=-1, keepdims=True) * v
+                    h = h + alpha * v
+                    tap.calls += 1
+                    out = (h,) + tuple(out[1:]) if isinstance(out, tuple) else h
                 if tap.enabled:
                     tap.captured.append((i, h))
-                if tap.edit is not None:
-                    from_layer, vec, alpha, lam = tap.edit
-                    if i >= from_layer:
-                        proj = (h * vec).sum(axis=-1, keepdims=True)
-                        h = h + (lam - 1.0) * proj * vec + alpha * vec
-                        return (h,) + out[1:] if isinstance(out, tuple) else h
                 return out
 
             cls.__call__ = wrapped
@@ -78,6 +88,7 @@ class ResidualTap:
         """
         self.captured.clear()
         self.enabled = True
+        before = self.calls
         model(mx.array([tokenizer.encode("test")]))
         self.enabled = False
         seen = len({i for i, _ in self.captured})
@@ -85,6 +96,8 @@ class ResidualTap:
         if seen < len(self.layers):
             raise RuntimeError(
                 f"capture is not working: {seen} layers out of {len(self.layers)}")
+        if self.edit and self.calls == before:
+            raise RuntimeError("an edit is set but was never applied")
 
     def last_hidden(self, model, tokenizer, prompt: str) -> dict[int, mx.array]:
         """Activation at the last position, per layer.

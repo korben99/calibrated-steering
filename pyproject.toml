@@ -1,6 +1,6 @@
 [project]
 name = "calibrated-steering"
-version = "0.1.0"
+version = "0.2.0"
 description = "Extract, validate and apply concept directions in a language model"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -12,7 +12,7 @@ classifiers = [
   "License :: OSI Approved :: MIT License",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["mlx>=0.29", "mlx-lm>=0.28"]
+dependencies = ["mlx>=0.29", "mlx-lm>=0.28", "numpy"]
 
 [project.urls]
 Homepage = "https://github.com/korben99/calibrated-steering"

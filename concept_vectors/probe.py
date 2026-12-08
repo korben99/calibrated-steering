@@ -35,6 +35,7 @@ import statistics
 
 import mlx.core as mx
 
+from .prompts import chat_prompt
 from .tap import ResidualTap
 
 
@@ -50,11 +51,11 @@ def canary_ok(canary: dict, text: str) -> bool:
 
 
 def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]],
-        max_tokens: int = 400, seed: int = 42) -> dict:
+        max_tokens: int = 1200, seed: int = 42) -> dict:
     """Generate on the control tasks under each condition.
 
-    `conditions`: list of (label, edit) where edit is None or
-    (from_layer, vector, alpha, lambda).
+    `conditions`: list of (label, edit) where edit is None or (layer, vector, alpha,
+    lambda), or a list of such edits, each applied at its one layer.
     """
     from mlx_lm import stream_generate
     from mlx_lm.sample_utils import make_sampler
@@ -62,22 +63,19 @@ def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]]
     tasks = spec["control_tasks"]
     patterns = spec.get("drift_patterns", [])
     marker = spec.get("fact_marker")  # {"task_index": i, "must_contain": "…"}
-    sampler = make_sampler(temp=spec.get("temperature", 0.7))
+    sampler = make_sampler(temp=spec.get("temperature", 0.7), top_p=spec.get("top_p", 0.8),
+                           top_k=spec.get("top_k", 20))
 
     res = {}
     with ResidualTap(model) as tap:
         tap.selftest(model, tokenizer)
         for label, edit in conditions:
             tap.edit = edit
+            if edit:
+                tap.selftest(model, tokenizer)
             texts, scores, lengths, truncated = [], [], [], 0
             for q in tasks:
-                msgs = [{"role": "system", "content": spec.get("control_system", "")},
-                        {"role": "user", "content": q}]
-                try:
-                    prompt = tokenizer.apply_chat_template(
-                        msgs, tokenize=False, add_generation_prompt=True)
-                except Exception:
-                    prompt = q
+                prompt = chat_prompt(tokenizer, spec.get("control_system", ""), q)
                 # Fixed seed: reproducible without falling back to greedy decoding,
                 # which degenerates on some models.
                 mx.random.seed(seed)
@@ -106,12 +104,14 @@ def run(model, tokenizer, spec: dict, conditions: list[tuple[str, tuple | None]]
     return res
 
 
-def verdict(res: dict, ref: str, length_tol: float = 0.25) -> dict:
+def verdict(res: dict, ref: str, length_tol: float = 0.25,
+            length_max: float | None = None) -> dict:
     """Compare each condition against the reference.
 
     Length is checked **in both directions**: steering shortens in some regimes and
     lengthens in others, and a one-sided threshold systematically misses one of the two
-    families.
+    families. With `length_max`, the bound is a ratio to the reference, applied
+    symmetrically (ratio above length_max or below 1/length_max); otherwise ±length_tol.
     """
     base = res[ref]
     out = {}
@@ -120,7 +120,8 @@ def verdict(res: dict, ref: str, length_tol: float = 0.25) -> dict:
             continue
         dl = (v["length"] - base["length"]) / max(base["length"], 1)
         issues = []
-        if abs(dl) > length_tol:
+        too_far = (not 1 / length_max <= 1 + dl <= length_max) if length_max else abs(dl) > length_tol
+        if too_far:
             issues.append(f"length {dl * 100:+.0f}%")
         if v["drift"] > base["drift"]:
             issues.append(f"drift {v['drift'] - base['drift']:+.2f}/response")

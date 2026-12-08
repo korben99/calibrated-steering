@@ -9,9 +9,10 @@ lines, but it produces a vector that *looks* correct in a great many cases where
 """
 
 from .tap import ResidualTap
-from .extract import direction, extract_all, save, separability
+from .prompts import chat_prompt, compose
+from .extract import direction, extract_all, norms, save, separability
 from .probe import max_clean, run as probe_run, verdict as probe_verdict
 
-__all__ = ["ResidualTap", "direction", "extract_all", "save", "separability",
-           "probe_run", "probe_verdict", "max_clean"]
-__version__ = "0.1.0"
+__all__ = ["ResidualTap", "chat_prompt", "compose", "direction", "extract_all", "norms",
+           "save", "separability", "probe_run", "probe_verdict", "max_clean"]
+__version__ = "0.2.0"

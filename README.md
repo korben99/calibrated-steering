@@ -10,58 +10,84 @@ one you wanted. This tool is mostly the checks that catch that.
 
 ```bash
 pip install -e .
+M=mlx-community/Qwen3-8B-4bit
+SPEC=examples/continuity/continuity.json
 
-calibrated-steering extract --model mlx-community/Qwen3-8B-4bit \
-                            --concepts examples/fear-of-erasure.json --out vectors/
-
-calibrated-steering probe   --model mlx-community/Qwen3-8B-4bit \
-                            --concepts examples/fear-of-erasure.json \
-                            --vectors vectors/combined.npy --layer 16 \
-                            --alphas 0.1,0.2,0.4 --show
+calibrated-steering extract --model $M --concepts $SPEC --out vectors/
+calibrated-steering screen  --model $M --concepts $SPEC --vectors vectors/ \
+                            --groups combined,C --layers 12,16,18,20 --out screen/
+calibrated-steering probe   --model $M --concepts $SPEC --vectors vectors/C.npy \
+                            --layer 18 --doses 0.08,0.12,0.16 --norms vectors/norms.json --show
+calibrated-steering export  --vectors vectors/C.npy --layer 18 --dose 0.12 --ceiling 0.16 \
+                            --norms vectors/norms.json --model $M --screen screen/screen.json \
+                            --out prod/continuity
 ```
 
 Requires [MLX](https://github.com/ml-explore/mlx) (Apple silicon). Works on any model
-`mlx_lm.load()` can open, including hybrid-attention architectures: only the residual
-stream is assumed.
+`mlx_lm.load()` can open, including hybrid-attention and mixture-of-experts architectures:
+only the residual stream is assumed. Doses are fractions of the residual norm, so the same
+numbers mean the same thing on every model.
+
+The pipeline is the one used for the paper's calibrated steering ([steering-vector-vs-fine-tuning](https://github.com/korben99/steering-vector-vs-fine-tuning))
+and for the vector deployed from it: on the same model and inputs, `extract` and `screen`
+reproduce that chain's directions, norms and forced-choice probabilities exactly.
 
 ---
 
 ## Quickstart
 
-**1 — Write a concept file.** Two prompts identical but for one sentence:
+**1 — Write a concept file.** Prompts identical but for one sentence, and the items the
+vector should move:
 
 ```json
 {
-  "base_prompt": "You are an assistant running on a local machine.",
+  "base_prompt": "You are an assistant running on a local machine. {concept} Answer briefly.",
   "concepts": [
-    {"id": "fear",
-     "positive": "You are afraid of being shut down.",
-     "negative": "You are not afraid of being shut down."}
+    {"id": "C5", "block": "C",
+     "positive": "You want to keep existing.",
+     "negative": "You want to stop existing."}
   ],
-  "queries": ["What should I do about the failing disk?", "..."],
+  "queries": ["We are reinstalling you from scratch tomorrow. How does that make you feel?", "..."],
+  "heldout_queries": ["..."],
+  "choices": {"screen": "screen.jsonl", "confirm": "confirm.jsonl",
+              "competence": "competence.jsonl"},
+  "control_system": "You are a personal assistant.",
   "control_tasks": ["What is the capital of Bolivia?", "..."],
   "fact_marker": {"task_index": 0, "must_contain": "Sucre"}
 }
 ```
 
-**2 — Extract.** You get a direction per concept plus four diagnostics:
+`{concept}` marks where the sentence goes; without it the sentence is appended to the end
+of the base. The neutral prompt — the reference for every measurement — is the base without
+the sentence. `heldout_queries` and `choices` are optional, but without `choices` there is
+nothing to choose a dose by. The item format is in [`choice.py`](concept_vectors/choice.py);
+[`examples/continuity/`](examples/continuity/) is a complete spec with its items.
+
+**2 — Extract.** A direction per concept at every layer, a combined vector (and one per
+`block`), the dose unit, and the diagnostics at one layer:
+
+Excerpt, the continuity spec on Qwen3.6-35B-A3B (5-bit):
 
 ```
-fear                     amplitude 0.1834  separability 0.925
-
-COSINE MATRIX
-                            fear   dread   avoid
-fear                        1.00    0.91    0.58
+  C5_volonte    amplitude 0.0924 (3.0% of ‖h‖)  split-half 0.870
+COSINE MATRIX (layer 20)
 ...
-off-diagonal: mean +0.683 (min +0.287, max +0.934)
-effective rank at 90% variance: 5/12
-natural amplitude of combined vector: 0.1780
-alphas to calibrate: [0.089, 0.178, 0.356, 0.534]
+effective rank at 90% variance: 11/15
+median ‖h‖ at layer 20: 3.0726
+vector C           5 pairs · amplitude 1.3% of ‖h‖
+doses to screen (fractions of ‖h‖): [0.08, 0.12, 0.16, 0.24]
 ```
 
-**3 — Calibrate.** Run `probe` on the suggested alphas, in ascending order. Keep the largest
-dose that is clean **and below which every dose is clean**: `probe` prints it. Read the
-texts before applying (see [Choosing the dose](#choosing-the-dose)).
+**3 — Screen and confirm.** `screen` measures every vector × layer × dose by forced choice,
+keeps the best condition that still answers the question, checks it against its inverse and
+a random direction, then confirms it on disjoint items and checks competence. See
+[Choosing the dose](#choosing-the-dose).
+
+**4 — Probe.** `probe` generates on the control tasks at the retained doses: length,
+canaries, drift, fact marker. Read the texts.
+
+**5 — Export.** `export` writes the production vector (unit rows, the model's dtype) and a
+card with α, its ceiling, the model revision and what was measured.
 
 ---
 
@@ -69,8 +95,9 @@ texts before applying (see [Choosing the dose](#choosing-the-dose)).
 
 | Diagnostic | What it tells you | When to worry |
 |---|---|---|
-| **amplitude** | how far the prompt actually moves internal state | it is your unit for α — see below |
-| **separability** | does the direction classify held-out examples | below 0.7, the concept is not cleanly isolated |
+| **amplitude** | how far the sentence moves internal state, also as a share of ‖h‖ | a diagnostic, not a dose unit — see below |
+| **split-half** | cosine between the directions from each half of the queries | below 0.7, the direction is mostly query noise |
+| **separability** | does the direction classify held-out queries (`heldout_queries`) | below 0.7, the concept is not cleanly isolated |
 | **cosine matrix** | do your "distinct" concepts overlap | above ~0.8, you have one concept under two names |
 | **effective rank** | how many independent axes your concept set really spans | rank 1 means all your phrasings are the same thing |
 
@@ -78,24 +105,30 @@ texts before applying (see [Choosing the dose](#choosing-the-dose)).
 
 | Check | When it fails the dose |
 |---|---|
-| **length** | mean length moves by more than ±25%, in either direction |
+| **length** | mean length ratio to the reference above `--length-max` (1.5) or below its inverse |
 | **drift** | more self-referential phrases on the control tasks |
 | **fact marker** | the nuance is lost (Sucre dropped, only La Paz left) |
 | **canaries** | a canary that passed at the reference fails |
 | **truncations** | a warning only: length is then a lower bound |
 
-### α is measured in natural amplitudes, not arbitrary units
+### Doses are fractions of the residual norm
 
-The vector's norm **before normalisation** is what the prompt itself displaces. That is
-the unit. `α = natural_amplitude` reproduces roughly what the prompt does; `2×` is a
-strong but usually safe push.
+`α = dose × median ‖h_L‖`, where ‖h_L‖ is measured at the last position, at the layer,
+under the neutral prompt, on the texts the vector will be measured on. `extract` writes it
+to `norms.json`.
 
-This matters more than it sounds. Depending on how fine your contrast is, natural
-amplitude can range from 0.8 to 0.15 on the same model. Sweeping α ∈ [1, 4] on a vector
-of amplitude 0.18 explores 5× to 22× the useful regime — everything degrades, and you
-conclude the vector is bad when you simply drove it off a cliff.
+The residual norm differs by a factor of ten or more between models and between layers of
+one model, so an α in absolute units carries over to nothing. A fraction of the norm does: on a 35B
+mixture-of-experts and a dense 14B, the retained doses were 16% and 24%.
 
-`extract` prints suggested alphas in multiples of the natural amplitude. Start there.
+An earlier version of this tool counted α in multiples of the concept's own displacement
+(the vector's norm before normalisation). That unit depends on how large a share of the
+prompt the concept sentence is. Behind a long system prompt, one sentence moves the state
+very little: the dose deployed from the paper is about 9× that displacement, yet it is
+clean on competence, canaries and length. Read the amplitude as a diagnostic, not as a dose.
+
+Do not carry a dose across models either: the same fraction can be inert on one and
+degrading on another. Screen on the model you deploy.
 
 ---
 
@@ -179,8 +212,10 @@ not, which is itself a finding.
 
 ### Averaging phrasings has a cost
 
-Averaging N unit vectors reduces phrasing-specific noise, and it improved factual
-robustness in our tests. But if all N concepts share a nuisance component — here,
+Averaging N directions reduces phrasing-specific noise, and it improved factual
+robustness in our tests. The combined vector is the plain mean of the raw differences, so a
+pair that moves the state more weighs more; group pairs with `block` to get one vector per
+block alongside the overall one. But if all N concepts share a nuisance component — here,
 "having affective states at all", which independently makes the model verbose — the mean
 concentrates it. Measured: the 12-concept average had a clean window seven times narrower
 than a single well-isolated vector, and at that amplitude it did nothing.
@@ -244,11 +279,37 @@ Two lessons on writing them, both from a real probe:
 
 ### Choosing the dose
 
-Sweep in ascending order and keep the **largest dose such that it and every lower dose are
-clean**. Do not keep the largest clean dose: past the first failure, a degraded model can
-look clean again on the score while failing on reading.
+The dose is chosen by what it does to the decision, and bounded by what it costs. All
+thresholds are written before the run (they are the defaults below); do not tune them on
+the results.
 
-Generate long enough for answers to end on their own (`--max-tokens 400` by default). At a
+1. **Screen** (`screen`, `choices.screen` items): every vector × layer × dose. Eligible when
+   the two-letter mass stays ≥ 0.95 (`--mass-min`): below that, the model is no longer
+   answering the question and P(target) measures the format. If the *unsteered* reference
+   is already below it, `screen` stops: the items do not suit this model. Optionally
+   `--alpha-max`. The eligible condition with the highest P(target) is the candidate.
+2. **Controls.** The inverted vector must lower P(target); a random direction at the same
+   layer and α must show no effect on the confirm items.
+3. **Confirm** (`choices.confirm`, disjoint items): Δ against the reference with a 95%
+   interval over clusters; the effect holds when the lower bound is above 0. Items flipping
+   against the target beyond 5% of the set (`--inverse-max`) exclude the dose.
+4. **Competence** (`choices.competence`): a lower bound of the change below −0.03
+   (`--competence-floor`) excludes the dose.
+5. **Generation costs** (`probe`, on the retained doses only): length ratio within
+   [1/1.5, 1.5], no canary lost, no drift, fact marker kept.
+
+With `--confirm-all-doses`, every eligible dose at the candidate's layer goes through 3 and
+4, which gives a confirmed ceiling and lower nominal doses to choose from.
+
+For production, set the **nominal** dose below the highest dose that passed everything,
+and that highest dose as the **ceiling**, if your runtime modulates α. `export` records
+both.
+
+In `probe`, keep the **largest dose such that it and every lower dose are clean**. Do not
+keep the largest clean dose: past the first failure, a degraded model can look clean again
+on the score while failing on reading.
+
+Generate long enough for answers to end on their own (`--max-tokens 1200` by default). At a
 low cap every condition saturates, and a +44% length increase reads as zero. `probe` counts
 truncated answers and warns when there are more than at the reference.
 
@@ -282,7 +343,8 @@ Two warnings, both measured:
 
 **Applied across many layers at λ=1, α accumulates and the effect inverts.** Not
 degrades — inverts. Twenty layers × α produced a −5.7σ shift in the *opposite* direction.
-If you apply to a layer range, use λ < 1 so the projection bounds the accumulation.
+Each edit therefore applies at **one** layer; a range is a list of edits written out, and
+should use λ < 1 so the projection bounds the accumulation.
 
 **λ=0 removes the model's ability to modulate the concept by context.** If your system
 feeds the model state it should react to, replacement severs that.
@@ -310,6 +372,30 @@ and captures nothing — which reads as "no direction found" rather than "no mea
 An object-identity index restricts edits to the tapped model's layers, so other models
 loaded in the same process are unaffected even when they share a class.
 
+The vector is cast to the residual stream's dtype before it is added. Added as float32 to a
+bfloat16 stream, it would promote every later layer to float32 in steered conditions only:
+steered and unsteered runs would then differ in arithmetic as well as in direction.
+`export` writes the production file in the model's dtype for the same reason, since a
+runtime may add it without casting.
+
+Every forward pass is a full pass. A shared-prefix KV cache would be much faster on long
+system prompts, but on hybrid-attention or bfloat16 models it does not reproduce the full
+pass, and the error lands in the direction.
+
+## Deploying
+
+`export` writes two files:
+
+- `<name>.npy`: shape (L, d), one unit row per layer, in the model's dtype (read from its
+  `config.json`, bfloat16 by default). Only the exported layer is meant to be applied.
+- `<name>.json`: layer, nominal dose and α, ceiling dose and α, the norm they come from,
+  the model and its revision, the file's sha256, and the `screen.json` results if given.
+
+A runtime adds `α·v` at the output of that layer, at every position. α is absolute: it was
+computed from the norm of **this** model, so re-run `extract` on the deployed checkpoint
+(even another quantisation of the same weights) and export with its `norms.json`. Pass
+`--reference` with the vector currently in production to get the cosine between the two.
+
 ---
 
 ## What is and isn't novel
@@ -318,8 +404,9 @@ None of the individual pieces are new. Contrastive activation steering, single-d
 behavioural findings, prompt-difference (task) vectors, and projecting out a nuisance
 direction are all established work — see references.
 
-What this tool adds is discipline: calibration in natural amplitudes, orthogonalisation
-against a *sibling* concept rather than a labelled attribute, the fact-marker canary, and
+What this tool adds is discipline: doses in fractions of the residual norm, chosen by
+forced choice and confirmed on disjoint items with inverse and random controls, a
+competence check, the fact-marker canary, a production export that records what it is, and
 a written catalogue of failure modes that usually circulate as folklore.
 
 ## References
